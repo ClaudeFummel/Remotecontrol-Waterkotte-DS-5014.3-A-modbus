@@ -5,7 +5,7 @@
 #include <stdint.h>
 struct Value { uint16_t reg; char type; uint8_t group; const char *name; const char *unit; };
 const char *const GROUPS[] = {"Einstellungen", "Messwerte", "Heizen", "Kühlen", "Warmwasser", "Schwimmbecken", "Stufe 2", "Betriebsstunden", "Letzter Ausfall", "Service", "Störungen und Warnungen", "Kommunikation", "Voreinstellung", "Leistung", "Info", "System", "Diagnose"};
-constexpr size_t QUICK = 12;  // die ersten werden am haeufigsten gelesen
+constexpr size_t QUICK = 14;  // die ersten werden am haeufigsten gelesen
 const Value VALUES[] = {
   {593, 'f', 1, "Vorlauf", "°C"},
   {561, 'f', 1, "Rücklauf", "°C"},
@@ -19,6 +19,8 @@ const Value VALUES[] = {
   {4929, 'c', 15, "Betriebszustand", ""},
   {4945, 'b', 15, "Digitale Ausgänge", ""},
   {1089, 'f', 2, "Sollwert Rücklauf (Display)", "°C"},
+  {1009, 'j', 2, "Abschaltung", ""},
+  {1729, 'j', 4, "Abschaltung", ""},
   {4001, 'f', 13, "Elektrisch", "kW"},
   {4033, 'f', 13, "Thermisch", "kW"},
   {4065, 'f', 13, "COP", ""},
@@ -35,7 +37,6 @@ const Value VALUES[] = {
   {913, 'f', 1, "Schwimmbecken", "°C"},
   {945, 'f', 1, "Druck Verdampfer", "bar"},
   {977, 'f', 1, "Druck Kondensator", "bar"},
-  {1009, 'j', 2, "Abschaltung", ""},
   {1025, 't', 2, "Beginn", ""},
   {1041, 't', 2, "Ende", ""},
   {1057, 'f', 2, "Heizkurve: Einsatz ab Außentemperatur", "°C"},
@@ -62,7 +63,6 @@ const Value VALUES[] = {
   {1633, 'f', 3, "Rücklauf Ist", "°C"},
   {1665, 'f', 3, "Rücklauf Soll", "°C"},
   {1697, 'f', 3, "Hysterese", "K"},
-  {1729, 'j', 4, "Abschaltung", ""},
   {1745, 't', 4, "Beginn", ""},
   {1761, 't', 4, "Ende", ""},
   {1777, 'f', 4, "Warmwasser Ist", "°C"},

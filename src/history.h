@@ -94,9 +94,9 @@ void logBegin() {
 
 // Protokoll jeder Aenderung: v[0] Register, v[1] alt, v[2] neu (Temperatur * 100 oder Uhrzeit hh<<8|mm),
 // v[3] bestaetigt, v[4] Grund, v[5] 1 = von Claude ausgeloest
-enum Why : uint8_t { BY_HEAT = 1, BY_WATER, BY_BUTTON, BY_EVENING, BY_EXPIRY, BY_CANCEL, BY_SWITCH, BY_TEST, BY_REACHED, BY_AUTO, BY_DISPLAY, BY_SCALE };
+enum Why : uint8_t { BY_HEAT = 1, BY_WATER, BY_BUTTON, BY_EVENING, BY_EXPIRY, BY_CANCEL, BY_SWITCH, BY_TEST, BY_REACHED, BY_AUTO, BY_DISPLAY, BY_SCALE, BY_POWER, BY_LOCK, BY_LOCKEND };
 uint8_t eventWhy = 0;
-bool eventClaude = false;
+uint8_t eventClaude = 0;  // 0 Webseite oder von selbst, 1 Claude, 2 anderes Geraet ueber die API
 
 void logEvent(uint16_t reg, int16_t before, int16_t after, bool ok, uint32_t when = 0) {
   if (!logPart) return;

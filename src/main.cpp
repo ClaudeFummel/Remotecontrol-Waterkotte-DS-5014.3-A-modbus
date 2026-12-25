@@ -1,5 +1,6 @@
 // Fernsteuerung fuer Waterkotte DS 5014.3 A (Regler WPCU.C) mit ESP32 D1 mini + RS232-Modul, siehe README.md
-// Geschrieben wird nur in writeTemp() (1089, 1121, 1377, 1809) und writeTime() (Warmwasserzeiten 1745, 1761).
+// Geschrieben wird nur in writeTemp() (1089, 1121, 1377, 1809) writeTime() (Warmwasserzeiten 1745, 1761)
+// und writeFlag() (Abschaltung Heizen 1009 und Warmwasser 1729).
 //
 // Verkabelung: Violett VCC -> IO21, Grau -> IO17 (Empfang), Weiss -> IO16 (Senden), Schwarz GND -> GND neben IO16 (nicht RST)
 // Bedienung:   http://waterkotte-esp.local  (oder IP-Adresse)
@@ -17,7 +18,7 @@
 #include <driver/uart.h>
 
 constexpr char HOST[] = "waterkotte-esp";
-constexpr char VERSION[] = "0.9";
+constexpr char VERSION[] = "0.10";
 constexpr int PIN_POWER = 21;
 constexpr uint8_t SLAVE = 1;
 constexpr uint32_t BAUD = 9600;
@@ -374,7 +375,24 @@ struct Boost {
 } boost = {};
 bool boostStop = false;
 const Reading *reading(uint16_t reg);
-bool boostCancelled = false, cancelledByClaude = false, boostReached = false;
+bool boostCancelled = false, boostReached = false;
+uint8_t cancelledByClaude = 0;
+
+// Abschalten: [0] Heizen, [1] Warmwasser. Zwei Gruende getrennt gemerkt, damit das Ende der Notstrom-Sperre
+// nichts einschaltet, was der Benutzer ausgeschaltet hat. Aus ist, was von Hand aus ODER gesperrt ist.
+#ifdef BOOST_TEST  // Probelauf mit den Schaltern des abgeschalteten Schwimmbeckens und der Kuehlung
+constexpr uint16_t OFF_REG[2] = {1969, 1457};
+#else
+constexpr uint16_t OFF_REG[2] = {1009, 1729};
+#endif
+struct Power {
+  uint8_t hand[2], lock[2];
+  uint8_t applied[2];  // zuletzt bestaetigter Stand im Regler, 1 = aus
+  uint32_t until;      // Ende der Sperre als Unix-Zeit, 0 = ohne Ende
+} power = {};
+bool powerKnown = false;
+uint8_t powerWhy = 0, powerWho = 0;
+bool isOff(int i) { return power.hand[i] || power.lock[i]; }
 
 void saveBoost() { prefs.putBytes("boost", &boost, sizeof(boost)); }
 
@@ -419,6 +437,7 @@ bool writeTime(uint16_t reg, uint16_t value) {
 String startBoost(int length, int16_t target, int &code) {
   code = 409;
   if (boost.until) return "Läuft bereits.";
+  if (isOff(1)) return "Warmwasser ist abgeschaltet.";
   code = 503;
   uint32_t now = time(nullptr);
   if (now < 1700000000UL) return "Uhrzeit noch unbekannt, bitte gleich nochmal.";
@@ -454,8 +473,8 @@ void boostTick() {
   bool known = now > 1700000000UL;
   if (!boostStop && (known ? now < boost.until && boost.until - now <= 3600 : millis() < 300000)) return;
   // Nur zuruecksetzen, was noch von uns stammt. Wurde am Display etwas anderes eingestellt, bleibt es so.
-  eventWhy = boostCancelled ? BY_CANCEL : boostReached ? BY_REACHED : BY_EXPIRY;
-  eventClaude = boostCancelled && cancelledByClaude;
+  eventWhy = boostCancelled || isOff(1) ? BY_CANCEL : boostReached ? BY_REACHED : BY_EXPIRY;
+  eventClaude = boostCancelled ? cancelledByClaude : 0;
   auto undo = [](uint16_t reg, uint16_t ours, uint16_t old) {
     uint16_t r;
     if (!readOne(reg, 1, &r)) return false;
@@ -527,7 +546,7 @@ void eveningTick() {
     evening.day = day;
     evening.runs = 0;
   }
-  bool due = eveningOn && !boost.until && valid && f < EVENING_BELOW && m >= EVENING_FROM && m < EVENING_TO &&
+  bool due = eveningOn && !isOff(1) && !boost.until && valid && f < EVENING_BELOW && m >= EVENING_FROM && m < EVENING_TO &&
              evening.runs < EVENING_RUNS && now - (time_t)evening.end >= (time_t)EVENING_PAUSE;
   cold = due ? cold + 1 : 0;
   if (cold < 3) return;  // erst nach drei Messungen hintereinander
@@ -544,6 +563,103 @@ void eveningTick() {
   evening.start = now;
   evening.startTemp = evening.endTemp = lroundf(f * 100);
   prefs.putBytes("abend2", &evening, sizeof(evening));
+}
+
+// Schaltet genau ein Bit (Funktion 5), 1 = aus. Wiederholen ist hier harmlos, der Zielzustand bleibt derselbe.
+bool writeFlag(uint16_t reg, bool off) {
+  if (reg != OFF_REG[0] && reg != OFF_REG[1]) return false;
+  uint16_t before, r;
+  if (!readOne(reg, 1, &before)) return false;
+  r = before;
+  for (int i = 0; i < 3 && (r & 0xFF) != off; i++) {
+    uint8_t req[8] = {SLAVE, 5, (uint8_t)(reg >> 8), (uint8_t)reg, (uint8_t)(off ? 0xFF : 0), 0};
+    uint16_t c = crc16(req, 6);
+    req[6] = c & 0xFF;
+    req[7] = c >> 8;
+    uint8_t rx[32];
+    transferNoEcho(req, sizeof(req), rx, sizeof(rx), 5, 1);
+    quietCheck();
+    delay(100);
+    if (!readOne(reg, 1, &r)) r = before;
+  }
+  bool ok = (r & 0xFF) == off;
+  if ((before & 0xFF) != off) logEvent(reg, before & 0xFF, off, ok);
+  for (size_t k = 0; k < TOTAL; k++)
+    if (VALUES[k].reg == reg) {
+      readings[k].r[0] = r;
+      readings[k].at = millis();
+    }
+  return ok;
+}
+
+void savePower() { prefs.putBytes("power", &power, sizeof(power)); }
+
+// Bringt den Regler auf den gewuenschten Stand. false = noch nicht gelungen, powerTick versucht es weiter.
+bool applyPower() {
+  bool all = true;
+  for (int i = 0; i < 2; i++) {
+    if (power.applied[i] == isOff(i)) continue;
+    eventWhy = powerWhy;
+    eventClaude = powerWho;
+    if (writeFlag(OFF_REG[i], isOff(i))) power.applied[i] = isOff(i);
+    else all = false;
+  }
+  if (isOff(1) && boost.until) boostStop = true;
+  savePower();
+  return all;
+}
+
+void powerTick() {
+  static uint32_t next = 0, retry = 0;
+  static uint8_t seen[2] = {};
+  if ((int32_t)(millis() - next) < 0) return;
+  next = millis() + 5000;
+  const Reading *r[2] = {reading(OFF_REG[0]), reading(OFF_REG[1])};
+  if (!r[0] || !r[1]) return;
+  if (!powerKnown) {  // erster Start mit dieser Funktion
+    for (int i = 0; i < 2; i++) power.hand[i] = power.applied[i] = (r[i]->r[0] & 0xFF) == 1;
+    powerKnown = true;
+    savePower();
+  }
+  uint32_t now = time(nullptr);
+  if (power.until && now > 1700000000UL && now >= power.until) {
+    power.lock[0] = power.lock[1] = 0;
+    power.until = 0;
+    powerWhy = BY_LOCKEND;
+    powerWho = 0;
+    savePower();
+  }
+  bool open = false;
+  for (int i = 0; i < 2; i++) {
+    uint8_t cur = (r[i]->r[0] & 0xFF) == 1;
+    if (cur == isOff(i)) {
+      seen[i] = 0;
+      power.applied[i] = cur;
+    } else if (cur != power.applied[i]) {  // am Display umgeschaltet: gilt, wenn es zweimal hintereinander so steht
+      if (++seen[i] < 2) continue;
+      seen[i] = 0;
+      eventWhy = BY_DISPLAY;
+      eventClaude = 0;
+      logEvent(OFF_REG[i], power.applied[i], cur, true);
+      power.hand[i] = power.applied[i] = cur;
+      if (!cur) power.lock[i] = 0;
+      if (!power.lock[0] && !power.lock[1]) power.until = 0;
+      savePower();
+    } else open = true;
+  }
+  if (open && (int32_t)(millis() - retry) >= 0) retry = millis() + (applyPower() ? 0 : 15000);
+}
+
+// Fuer Webseite und API. heat/water: 1 = laeuft nach Zeitplan, 0 = aus (tatsaechlicher Stand im Regler)
+String powerJson() {
+  uint32_t now = time(nullptr);
+  const Reading *o = reading(4945);
+  auto b = [](bool v) { return String(v ? 1 : 0); };
+  return "{\"heat\":" + (powerKnown ? b(!power.applied[0]) : String("null")) + ",\"water\":" + (powerKnown ? b(!power.applied[1]) : String("null")) +
+         ",\"pending\":" + b(power.applied[0] != isOff(0) || power.applied[1] != isOff(1)) + ",\"handHeat\":" + b(!power.hand[0]) + ",\"handWater\":" + b(!power.hand[1]) +
+         ",\"lockHeat\":" + b(power.lock[0]) + ",\"lockWater\":" + b(power.lock[1]) +
+         ",\"lockMinutes\":" + (power.until ? String(power.until > now ? (power.until - now + 59) / 60 : 0) : String("null")) +
+         ",\"compressor\":" + (o ? b(o->r[0] & 1) : String("null")) + "}";
 }
 
 // Heiztemperatur nach echter Aussentemperatur. Der Fuehler der Anlage steht fest auf 0 Grad, daher ist der
@@ -1087,7 +1203,8 @@ bool allowed(Why why) {
     return false;
   }
   eventWhy = why;
-  eventClaude = server.header("X-Heizung") == "claude";
+  String who = server.header("X-Heizung");
+  eventClaude = who == "claude" ? 1 : who == "1" ? 0 : 2;
   return true;
 }
 
@@ -1140,6 +1257,43 @@ void setupServer() {
       sendText(low ? "Sendeleitung fest LOW\n" : "Normalzustand\n");
     });
     server.on("/diag", HTTP_GET, [] { sendText(diag()); });
+    // Ein/Aus: GET = Stand, POST ?heat=0|1 und/oder ?water=0|1
+    server.on("/power", HTTP_GET, [] { server.send(200, "application/json", powerJson()); });
+    server.on("/power", HTTP_POST, [] {
+      if (!allowed(BY_POWER)) return;
+      const char *names[2] = {"heat", "water"};
+      bool any = false;
+      for (const char *n : names) {
+        if (!server.hasArg(n)) continue;
+        any = true;
+        if (server.arg(n) != "0" && server.arg(n) != "1") return server.send(400, "application/json", "{\"error\":\"heat und water: 0 oder 1\"}");
+      }
+      if (!any) return server.send(400, "application/json", "{\"error\":\"heat oder water fehlt\"}");
+      if (!powerKnown) return server.send(503, "application/json", "{\"error\":\"Werte noch nicht gelesen\"}");
+      for (int i = 0; i < 2; i++)
+        if (server.hasArg(names[i])) power.hand[i] = server.arg(names[i]) == "0";
+      powerWhy = BY_POWER;
+      powerWho = eventClaude;
+      int code = applyPower() ? 200 : 502;
+      server.send(code, "application/json", powerJson());
+    });
+    // Notstrom-Sperre: ?on=1 sperrt beides, mit heat=0 oder water=0 wird dieser Teil ausgelassen, minutes = Ende von selbst. ?on=0 hebt auf.
+    server.on("/lock", HTTP_POST, [] {
+      if (!allowed(BY_LOCK)) return;
+      String on = server.arg("on");
+      long minutes = server.arg("minutes").toInt();
+      bool parts[2] = {server.arg("heat") != "0", server.arg("water") != "0"};
+      if ((on != "0" && on != "1") || (!parts[0] && !parts[1]) || (server.hasArg("minutes") && (minutes < 1 || minutes > 10080)))
+        return server.send(400, "application/json", "{\"error\":\"on=0|1, heat=0|1, water=0|1, minutes=1..10080\"}");
+      uint32_t now = time(nullptr);
+      if (!powerKnown || (minutes && now < 1700000000UL)) return server.send(503, "application/json", "{\"error\":\"Noch nicht bereit\"}");
+      for (int i = 0; i < 2; i++) power.lock[i] = on == "1" && parts[i];
+      power.until = on == "1" && minutes ? now + minutes * 60 : 0;
+      powerWhy = BY_LOCK;
+      powerWho = eventClaude;
+      int code = applyPower() ? 200 : 502;
+      server.send(code, "application/json", powerJson());
+    });
     // Sollwert Temperatur, der Aufschlag bleibt
     server.on("/soll", HTTP_POST, [] {
       if (!allowed(BY_HEAT)) return;
@@ -1237,6 +1391,8 @@ void setupServer() {
       setKnown(k);
       sendText(s + "\n");
     });
+    // Schaltet wie von Hand am Display, ohne dass die Logik davon weiss
+    server.on("/flagtest", HTTP_POST, [] { sendText(writeFlag(OFF_REG[server.arg("i").toInt() & 1], server.arg("off") == "1") ? "ok\n" : "fehler\n"); });
     server.on("/testtemp", HTTP_POST, [] { testTemp = server.arg("v").toFloat(); sendText("ok\n"); });
 #endif
     server.on("/log", HTTP_GET, sendLog);
@@ -1246,7 +1402,7 @@ void setupServer() {
     server.on("/data", HTTP_GET, [] {
       server.send(200, "application/json", String("{\"ver\":\"") + VERSION + "\",\"polls\":" + polls + ",\"hits\":" + hits + ",\"quiet\":" +
                   (millis() - lastHit) / 1000 + ",\"rssi\":" + WiFi.RSSI() + ",\"day\":[" + (dayId && shellyAt ? String(dayWh) : String("null")) + "," + (dayPrev ? String(dayPrev) : String("null")) + "]" + ",\"watt\":" + (shellyAt && millis() - shellyAt < 90000 ? String(shellyWatt, 0) : String("null")) +
-                  ",\"boost\":" + boostJson() + ",\"evening\":" + eveningJson() + ",\"auto\":" + autoJson() + ",\"events\":" + eventLog.seq + ",\"v\":" + jsonValues(true) + "}");
+                  ",\"boost\":" + boostJson() + ",\"evening\":" + eveningJson() + ",\"auto\":" + autoJson() + ",\"power\":" + powerJson() + ",\"events\":" + eventLog.seq + ",\"v\":" + jsonValues(true) + "}");
     });
     server.on("/probe", HTTP_GET, [] { sendText(probe()); });
     server.on("/swap", HTTP_POST, [] {
@@ -1326,6 +1482,7 @@ void setup() {
     addNow = prefs.getFloat("add", NAN);
     autoLast = prefs.getUInt("autoLast", 0);
     knownBase = prefs.getFloat("known", NAN);
+    if (prefs.getBytesLength("power") == sizeof(power)) powerKnown = prefs.getBytes("power", &power, sizeof(power)) == sizeof(power);
 #ifdef SEED_BASE  // einmalig: Zaehlerstand von Mitternacht aus Home Assistant
     prefs.putUInt("dayId", SEED_DAY);
     prefs.putUInt("dayBase", SEED_BASE);
@@ -1349,6 +1506,7 @@ void loop() {
   if (!safeMode) {
     poll();
     logTick();
+    powerTick();
     boostTick();
     eveningTick();
     pollShelly();
