@@ -147,7 +147,7 @@ for(let m of meta.filter(m=>m.g==i)){let r=t.insertRow();if(IMP.has(m.r))r.class
 $('q').oninput=()=>{let q=$('q').value.toLowerCase();for(let m of meta)m.row.hidden=!(m.n+' '+j.groups[m.g]+' '+m.r).toLowerCase().includes(q);
 for(let s of $('gs').children)s.hidden=![...s.querySelectorAll('tr')].some(r=>!r.hidden)}}
 async function tick(){try{if(!meta)await build();let j=await(await fetch('/data')).json();if(ver&&ver!=j.ver)return location.reload();ver=j.ver;D=j.v;bo=j.boost;ev=j.evening;pw=j.watt;dy=j.day;au=j.auto;draw();plans();eve();events(j.events);
-let n=Object.keys(D).length;$('st').textContent=(j.quiet>30?'⚠ Heizung antwortet seit '+j.quiet+' s nicht':'Heizung verbunden')+' · '+n+' von '+meta.length+' Werten gelesen · WLAN '+j.rssi+' dBm'}
+let n=Object.keys(D).length;$('st').textContent=(j.quiet>30?'⚠ Heizung antwortet seit '+j.quiet+' s nicht':'Heizung verbunden')+' · '+n+' von '+meta.length+' Werten gelesen · WLAN '+j.rssi+' dBm'+' · Version '+ver}
 catch(e){$('st').textContent='⚠ ESP32 nicht erreichbar'}setTimeout(tick,on?8000:3000)}
 async function go(p,post){on=0;$('o').textContent='Bitte warten...';try{$('o').textContent=await(await fetch('/'+p,{method:post?'POST':'GET'})).text()}catch(e){$('o').textContent='ESP32 nicht erreichbar'}}
 async function live(){on=!on;let n=0;while(on){try{let t=await(await fetch('/loop')).text();if(on)$('o').textContent=(t.includes('OK:')?'✔ Kontakt, alles OK':'✘ kein Signal')+' (Test '+(++n)+', nochmal tippen = Stopp)'}catch(e){}await new Promise(r=>setTimeout(r,200))}}

@@ -17,7 +17,7 @@
 #include <driver/uart.h>
 
 constexpr char HOST[] = "waterkotte-esp";
-constexpr char VERSION[] = "test-37";
+constexpr char VERSION[] = "0.9";
 constexpr int PIN_POWER = 21;
 constexpr uint8_t SLAVE = 1;
 constexpr uint32_t BAUD = 9600;
