@@ -18,7 +18,7 @@
 #include <driver/uart.h>
 
 constexpr char HOST[] = "waterkotte-esp";
-constexpr char VERSION[] = "0.10";
+constexpr char VERSION[] = "0.11";
 constexpr int PIN_POWER = 21;
 constexpr uint8_t SLAVE = 1;
 constexpr uint32_t BAUD = 9600;
@@ -966,7 +966,7 @@ String trace(uint8_t fc, uint16_t reg, uint16_t count, int n, int listen, int fl
 bool connectStrongest(const String &ssid, const String &psk) {
   WiFi.disconnect();
   delay(100);
-  int best = -1, n = WiFi.scanNetworks();
+  int best = -1, n = WiFi.scanNetworks(false, true, false, 300, 0, ssid.c_str());  // gezielt fragen, findet auch versteckte WLANs
   for (int i = 0; i < n; i++)
     if (WiFi.SSID(i) == ssid && (best < 0 || WiFi.RSSI(i) > WiFi.RSSI(best))) best = i;
   if (best >= 0) WiFi.begin(ssid.c_str(), psk.c_str(), WiFi.channel(best), WiFi.BSSID(best));
@@ -984,7 +984,7 @@ bool connectStrongest(const String &ssid, const String &psk) {
 
 // Sucht Accesspoints mit dem eigenen WLAN-Namen und liefert das staerkste Signal.
 int scanBest(String &list) {
-  int best = -127, n = WiFi.scanNetworks();
+  int best = -127, n = WiFi.scanNetworks(false, true, false, 300, 0, WiFi.SSID().c_str());
   for (int i = 0; i < n; i++) {
     if (WiFi.SSID(i) != WiFi.SSID()) continue;
     best = max(best, (int)WiFi.RSSI(i));
@@ -993,6 +993,28 @@ int scanBest(String &list) {
   }
   WiFi.scanDelete();
   return best;
+}
+
+// Bevorzugtes WLAN aus secrets.ini, das bisherige bleibt als Rueckfall gespeichert.
+constexpr bool WLAN_SET = sizeof(WLAN_SSID) > 1 && sizeof(WLAN_PASSWORD) > 8;
+
+bool connectPreferred() {
+  if (!connectStrongest(WLAN_SSID, WLAN_PASSWORD) || WiFi.SSID() != WLAN_SSID) return false;
+  if (!prefs.getBool("wlanOk", false)) prefs.putBool("wlanOk", true);
+  return true;
+}
+
+// Haengt er am Rueckfall-WLAN, alle 10 Minuten nachsehen, ob das bevorzugte wieder da ist.
+void backToPreferred() {
+  static uint32_t last = 0;
+  if (!WLAN_SET || millis() - last < 600000 || WiFi.status() != WL_CONNECTED || WiFi.SSID() == WLAN_SSID) return;
+  last = millis();
+  if (!prefs.getBool("wlanOk", false)) return;  // hat noch nie geklappt, vermutlich falsches Passwort
+  int n = WiFi.scanNetworks(false, true, false, 300, 0, WLAN_SSID);
+  bool there = false;
+  for (int i = 0; i < n; i++) there |= WiFi.SSID(i) == WLAN_SSID && WiFi.RSSI(i) > -80;
+  WiFi.scanDelete();
+  if (there && !connectPreferred()) connectStrongest(prefs.getString("oldSsid"), prefs.getString("oldPsk"));
 }
 
 // Bei schwachem Empfang alle 5 Minuten nach einem deutlich staerkeren Accesspoint suchen.
@@ -1008,10 +1030,10 @@ void roam() {
 
 String status() {
   return String("Version ") + VERSION + (safeMode ? " (Notbetrieb: nur WLAN und OTA)" : "") +
-         "\nIP " + WiFi.localIP().toString() + ", WLAN " + WiFi.RSSI() + " dBm, AP " + WiFi.BSSIDstr() + "\nRX=IO" + pinRx +
+         "\nIP " + WiFi.localIP().toString() + ", WLAN " + WiFi.SSID() + " " + WiFi.RSSI() + " dBm, AP " + WiFi.BSSIDstr() + "\nRX=IO" + pinRx +
          " TX=IO" + pinTx + ", 9600 8N1\nLaeuft seit " + millis() / 1000 + " s, freier Speicher " + ESP.getFreeHeap() / 1024 +
          " KB\nVerlauf: " + minuteLog.used() + " von " + minuteLog.slots() + " Minuten und " + hourLog.used() + " von " +
-         hourLog.slots() + " Stunden belegt, Schreibfehler " + logErrors + "\n";
+         hourLog.slots() + " Stunden, " + dayLog.used() + " von " + dayLog.slots() + " Tagen belegt, Schreibfehler " + logErrors + "\n";
 }
 
 void sendText(const String &s) { server.send(200, "text/plain; charset=utf-8", s); }
@@ -1037,11 +1059,18 @@ void countDay(const char *json) {
     return (uint32_t)((l.tm_year + 1900) * 10000 + (l.tm_mon + 1) * 100 + l.tm_mday);
   };
   uint32_t id = idOf(now);
-  if (id != dayId || wh < dayBase) {  // neuer Tag, oder der Zaehler wurde zurueckgesetzt
+  int32_t used = wh - dayBase;
+  if (id == dayId && used < (int32_t)dayWh) {  // Zaehler zurueckgesetzt: bisherigen Verbrauch von heute behalten
+    dayBase = wh - dayWh;                      // darf unter null gehen, gerechnet wird nur mit der Differenz
+    prefs.putUInt("dayBase", dayBase);
+  } else if (id != dayId) {
     struct tm l;
     localtime_r(&now, &l);
-    bool next = dayId && dayId == idOf(now - (l.tm_hour + 2) * 3600) && wh >= dayBase;
-    if (id != dayId) dayPrev = next ? wh - dayBase : 0;
+    bool next = dayId && dayId == idOf(now - (l.tm_hour + 2) * 3600) && used >= 0;
+    dayPrev = next ? used : 0;
+    // laenger als einen Tag aus: nur die Summe mehrerer Tage ist bekannt
+    if (dayId && id > dayId && !next && used >= 0)
+      logDay(dayId, used, constrain((int)lroundf((dayStart(id) - dayStart(dayId)) / 86400.0f), 1, 255));
     dayId = id;
     dayBase = wh;
     prefs.putUInt("dayId", dayId);
@@ -1049,6 +1078,7 @@ void countDay(const char *json) {
     prefs.putUInt("dayPrev", dayPrev);
   }
   dayWh = wh - dayBase;
+  if (dayPrev) logDay(idOf(dayStart(dayId, -1) + 43200), dayPrev, 1);  // schreibt nur, wenn der Tag noch fehlt
 }
 
 void pollShelly() {
@@ -1095,12 +1125,22 @@ const Reading *reading(uint16_t reg) {
   return nullptr;
 }
 
+// Grund des letzten Starts, wenn er nicht gewollt war: esp_reset_reason oder BOOT_WLAN. 0 = Update oder Neustart per Knopf.
+constexpr int BOOT_WLAN = 100;
+int bootReason = 0;
+
 // Jede volle Minute einen Datensatz ablegen, sobald die Uhrzeit bekannt ist.
 void logTick() {
   static uint32_t lastMinute = 0;
   uint32_t minute = time(nullptr) / 60;
   if (!logPart || minute < 1700000000UL / 60 || minute == lastMinute || millis() < 60000) return;
   lastMinute = minute;
+  if (bootReason) {  // Protokoll: "Register" 2 = Neustart des ESP32
+    eventWhy = BY_BOOT;
+    eventClaude = 0;
+    logEvent(2, 0, bootReason, true, time(nullptr) - millis() / 1000);
+    bootReason = 0;
+  }
   Rec r = {};
   r.time = minute * 60;
   bool any = false;
@@ -1168,11 +1208,62 @@ void sendLog() {
   server.sendContent("");
 }
 
+// /days: je Tag [Beginn, Wh, davon Warmwasser Wh, Laufzeit min, Starts, Aussen * 100, Anzahl Tage], aelteste zuerst.
+void sendDays() {
+  uint32_t days = server.hasArg("n") ? constrain(server.arg("n").toInt(), 1L, 1536L) : 1536;
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+  String s = "[";
+  bool first = true;
+  dayLog.each(time(nullptr) - (days + 1) * 86400, [&](const Rec &r) {
+    s += (first ? "[" : ",[") + String(r.time) + "," + dayWhOf(r);
+    first = false;
+    for (int i = 2; i < 6; i++) s += r.v[i] == NODATA ? String(",null") : "," + String((int)r.v[i] * (i == 2 ? 10 : 1));
+    s += "," + String(r.out) + "]";
+    if (s.length() > 2000) {
+      server.sendContent(s);
+      s = "";
+    }
+  });
+  server.sendContent(s + "]");
+  server.sendContent("");
+}
+
+// Setzt voraus, dass sendCsv() den Kopf der Antwort schon geschickt hat.
+void sendDaysCsv() {
+  String s = "Datum;Strom kWh;davon Warmwasser kWh;Kompressor Stunden;Starts;Aussen;Tage\n";
+  auto cell = [&](const Rec &r, int i, float scale, int digits) {
+    String x = r.v[i] == NODATA ? String("") : String(r.v[i] * scale, digits);
+    x.replace('.', ',');
+    s += ";" + x;
+  };
+  dayLog.each(0, [&](const Rec &r) {
+    time_t t = r.time;
+    char b[24];
+    strftime(b, sizeof(b), "%d.%m.%Y", localtime(&t));
+    String kwh(dayWhOf(r) / 1000.0f, 2);
+    kwh.replace('.', ',');
+    s += String(b) + ";" + kwh;
+    cell(r, 2, 0.01f, 2);
+    cell(r, 3, 1 / 60.0f, 1);
+    cell(r, 4, 1, 0);
+    cell(r, 5, 0.01f, 1);
+    s += ";" + String(r.out) + "\n";
+    if (s.length() > 3000) {
+      server.sendContent(s);
+      s = "";
+    }
+  });
+  if (s.length()) server.sendContent(s);
+  server.sendContent("");
+}
+
 // Alles als Tabelle fuer Excel (Strichpunkt, Komma als Dezimalzeichen).
 void sendCsv() {
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.sendHeader("Content-Disposition", "attachment; filename=heizung-verlauf.csv");
   server.send(200, "text/csv; charset=utf-8", "");
+  if (server.arg("art") == "tage") return sendDaysCsv();
   bool hourly = server.arg("art") == "stunden";
   Ring &ring = hourly ? hourLog : minuteLog;
   String s = String(LOG_HEADER) + (hourly ? "Kompressor %;Starts\n" : "Ausgaenge;Zustand\n");
@@ -1397,6 +1488,7 @@ void setupServer() {
 #endif
     server.on("/log", HTTP_GET, sendLog);
     server.on("/log.csv", HTTP_GET, sendCsv);
+    server.on("/days", HTTP_GET, sendDays);
     server.on("/json", HTTP_GET, [] { server.send(200, "application/json", jsonValues(false)); });
     server.on("/meta", HTTP_GET, [] { server.send(200, "application/json; charset=utf-8", metaJson()); });
     server.on("/data", HTTP_GET, [] {
@@ -1450,6 +1542,7 @@ void setup() {
   bool crash = why == ESP_RST_PANIC || why == ESP_RST_INT_WDT || why == ESP_RST_TASK_WDT || why == ESP_RST_WDT;
   int boots = crash ? prefs.getInt("count", 0) + 1 : 0;
   prefs.putInt("count", boots);
+  bootReason = why == ESP_RST_SW ? 0 : why;
   safeMode = boots >= SAFE_MODE_BOOTS;
 
   WiFi.setHostname(HOST);
@@ -1459,13 +1552,30 @@ void setup() {
   wm.setConfigPortalTimeout(300);
   WiFi.mode(WIFI_STA);
   String ssid = wm.getWiFiSSID(), psk = wm.getWiFiPass();
-  bool strongest = ssid.length() && connectStrongest(ssid, psk);
+  bool strongest = false;
+  if (WLAN_SET) {
+    if (ssid.length() && ssid != WLAN_SSID && (prefs.getString("oldSsid") != ssid || prefs.getString("oldPsk") != psk)) {
+      prefs.putString("oldSsid", ssid);
+      prefs.putString("oldPsk", psk);
+    }
+    strongest = connectPreferred();
+    if (!strongest && prefs.isKey("oldSsid")) {
+      ssid = prefs.getString("oldSsid");
+      psk = prefs.getString("oldPsk");
+    }
+  }
+  if (!strongest) strongest = ssid.length() && connectStrongest(ssid, psk);
   if (!wm.autoConnect("Waterkotte-Setup", SETUP_PASSWORD)) {
     prefs.putInt("count", 0);  // kein Absturz, nur kein WLAN
+    prefs.putBool("noWlan", true);
     ESP.restart();
   }
   if (!strongest) connectStrongest(WiFi.SSID(), WiFi.psk());
   WiFi.setAutoReconnect(true);
+  if (prefs.getBool("noWlan", false)) {
+    if (!bootReason) bootReason = BOOT_WLAN;
+    prefs.putBool("noWlan", false);
+  }
 
   ArduinoOTA.setHostname(HOST);
   ArduinoOTA.setPassword(OTA_PASSWORD);
@@ -1514,8 +1624,12 @@ void loop() {
     autoTick();
   }
   roam();
+  backToPreferred();
   static uint32_t lastWifi = 0;
   if (WiFi.status() == WL_CONNECTED) lastWifi = millis();
-  else if (millis() - lastWifi > 120000) ESP.restart();
+  else if (millis() - lastWifi > 120000) {
+    prefs.putBool("noWlan", true);
+    ESP.restart();
+  }
   delay(2);
 }

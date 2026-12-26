@@ -8,7 +8,8 @@ Ein ESP32 liest und steuert eine Waterkotte-Erdwärmepumpe **DS 5014.3 A** mit R
 
 ## Was es kann
 
-- Alle 158 bekannten Werte anzeigen, mit Verlauf (Minuten für 20 Tage, Stunden für rund 2 Jahre) und CSV-Export
+- Alle 158 bekannten Werte anzeigen, mit Verlauf (Minuten für 20 Tage, Stunden für rund 1,5 Jahre) und CSV-Export
+- Stromverbrauch pro Tag für rund 4 Jahre, mit Anteil Warmwasser, Laufzeit, Starts und Außentemperatur
 - **Heizung nach Außentemperatur regeln**, auch mit defektem Außenfühler (Wetter von Open-Meteo)
 - **Heizung und Warmwasser aus- und einschalten**, einzeln oder zusammen, per Knopf oder API
 - Notstrom-Sperre, zum Beispiel für eine Victron-Anlage
@@ -55,8 +56,10 @@ Voraussetzung ist [PlatformIO](https://platformio.org/).
 
 1. `secrets.example.ini` nach `secrets.ini` kopieren und ausfüllen
 2. Erstes Mal per USB: `pio run -e usb -t upload`
-3. Mit dem WLAN `Waterkotte-Setup` verbinden und das eigene WLAN eintragen
-4. Danach über WLAN: `pio run -e ota -t upload`
+3. Mit dem WLAN `Waterkotte-Setup` verbinden und das eigene WLAN eintragen. Alternativ `wlan_name` und `wlan_password` in `secrets.ini` setzen, das geht auch für versteckte WLANs. Klappt dieses WLAN nicht, nimmt der ESP32 das bisherige
+4. Danach über WLAN: `pio run -e ota -t upload`. Der ESP32 holt das Update vom PC über Port 48266 ab
+
+Steht der ESP32 in einem abgeschotteten Netz, braucht er in der Firewall: den Shelly (TCP 80), das Internet (UDP 123 für die Uhrzeit, TCP 443 für das Wetter) und für Updates den PC (TCP 48266).
 
 Die Webseite ist dann unter `http://waterkotte-esp.local` erreichbar.
 
@@ -69,6 +72,7 @@ Alle POST-Aufrufe brauchen den Header `X-Heizung`. Das schützt nur vor fremden 
 | `GET /data` | alle aktuellen Werte als JSON |
 | `GET /meta` | Namen und Einheiten der Register |
 | `GET /log.csv`, `/log.csv?art=stunden` | Verlauf als Tabelle |
+| `GET /days?n=30`, `/log.csv?art=tage` | Stromverbrauch pro Tag als JSON oder Tabelle |
 | `GET /events` | Protokoll der Änderungen |
 | `GET /read?reg=561&count=2` | einzelne Register lesen |
 | `GET /power` | Stand von Heizung, Warmwasser, Sperre und Kompressor |

@@ -1,5 +1,6 @@
 // Verlauf: ein Datensatz (32 Byte) pro Minute, im Ring direkt in der sonst ungenutzten Datenpartition.
-// Davon bleiben rund 20 Tage, dazu ein zweiter Ring mit Stundenwerten fuer fast zwei Jahre.
+// Davon bleiben rund 20 Tage, dazu ein Ring mit Stundenwerten fuer gut 1,5 Jahre
+// und einer mit dem Stromverbrauch pro Tag fuer rund 4 Jahre.
 // Jeder Block wird nur einmal pro Umlauf geloescht (kein Verschleiss).
 #pragma once
 #include <Arduino.h>
@@ -80,7 +81,8 @@ struct Ring {
   }
 };
 Ring minuteLog{0, 224};   // 28672 Minuten = 19,9 Tage
-Ring hourLog{224, 120};   // 15360 Stunden = 640 Tage
+Ring hourLog{224, 108};   // 13824 Stunden = 576 Tage
+Ring dayLog{332, 12};     // 1536 Tage
 Ring eventLog{344, 8};     // die letzten 1000 Aenderungen an der Heizung
 
 void logBegin() {
@@ -89,12 +91,13 @@ void logBegin() {
   if (!logPart) return;
   minuteLog.begin();
   hourLog.begin();
+  dayLog.begin();
   eventLog.begin();
 }
 
 // Protokoll jeder Aenderung: v[0] Register, v[1] alt, v[2] neu (Temperatur * 100 oder Uhrzeit hh<<8|mm),
 // v[3] bestaetigt, v[4] Grund, v[5] 1 = von Claude ausgeloest
-enum Why : uint8_t { BY_HEAT = 1, BY_WATER, BY_BUTTON, BY_EVENING, BY_EXPIRY, BY_CANCEL, BY_SWITCH, BY_TEST, BY_REACHED, BY_AUTO, BY_DISPLAY, BY_SCALE, BY_POWER, BY_LOCK, BY_LOCKEND };
+enum Why : uint8_t { BY_HEAT = 1, BY_WATER, BY_BUTTON, BY_EVENING, BY_EXPIRY, BY_CANCEL, BY_SWITCH, BY_TEST, BY_REACHED, BY_AUTO, BY_DISPLAY, BY_SCALE, BY_POWER, BY_LOCK, BY_LOCKEND, BY_BOOT };
 uint8_t eventWhy = 0;
 uint8_t eventClaude = 0;  // 0 Webseite oder von selbst, 1 Claude, 2 anderes Geraet ueber die API
 
@@ -144,4 +147,57 @@ void logHour(uint32_t hourStart) {
   h.out = on * 100 / n;
   h.state = starts;
   hourLog.append(h);
+}
+
+// Tageswert. v[0..1] Verbrauch in Wh laut Zaehler, v[2] davon Warmwasser in 10 Wh, v[3] Laufzeit in Minuten,
+// v[4] Starts, v[5] Aussentemperatur * 100, out = Anzahl Tage (mehr als 1, wenn der ESP32 ueber Mitternacht aus war).
+// v[2..5] kommen aus den Minutenwerten und fehlen, wenn davon zu wenige da sind.
+uint32_t dayStart(uint32_t id, int plus = 0) {  // id = JJJJMMTT
+  struct tm l = {};
+  l.tm_year = id / 10000 - 1900;
+  l.tm_mon = id / 100 % 100 - 1;
+  l.tm_mday = id % 100 + plus;
+  l.tm_isdst = -1;
+  return mktime(&l);
+}
+
+uint32_t dayWhOf(const Rec &r) { return (uint16_t)r.v[0] | (uint32_t)(uint16_t)r.v[1] << 16; }
+
+void logDay(uint32_t id, uint32_t wh, uint8_t days) {
+  uint32_t from = dayStart(id), to = dayStart(id, 1);
+  if (!logPart || dayLog.lastTime >= from) return;
+  uint32_t n = 0, run = 0, starts = 0, all = 0, hot = 0, outN = 0;
+  int32_t out = 0;
+  int before = -1;
+  if (days == 1) minuteLog.each(from - 60, [&](const Rec &r) {
+    if (r.time >= to) return;
+    bool active = r.out & 1;
+    if (r.time >= from) {
+      n++;
+      run += active;
+      starts += active && before == 0;
+      if (r.v[6] != NODATA) {
+        all += r.v[6];
+        if (r.out & 64) hot += r.v[6];
+      }
+      if (r.v[LOG_N - 1] != NODATA) {
+        out += r.v[LOG_N - 1];
+        outN++;
+      }
+    }
+    before = active;
+  });
+  Rec d = {};
+  d.time = from;
+  for (size_t i = 0; i < LOG_N; i++) d.v[i] = NODATA;
+  d.v[0] = wh & 0xFFFF;
+  d.v[1] = wh >> 16;
+  if (n >= 1200) {
+    if (all) d.v[2] = lroundf((float)wh * hot / all / 10);
+    d.v[3] = run;
+    d.v[4] = starts;
+    if (outN) d.v[5] = out / (int32_t)outN;
+  }
+  d.out = days;
+  dayLog.append(d);
 }
